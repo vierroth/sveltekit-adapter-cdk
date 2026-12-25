@@ -103,6 +103,8 @@ export const handler = awslambda.streamifyResponse<APIGatewayProxyEventV2>(
 			cookies: response.headers.getSetCookie(),
 		});
 
+		stream.write("");
+
 		if (method === "HEAD" || !response.body) {
 			await response.body?.cancel();
 			stream.end();
