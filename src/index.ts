@@ -202,7 +202,7 @@ export default function ({
 					"utf8",
 				);
 
-				for (const filename of ["handler.esm.js", "edge-handler.esm.js"]) {
+				for (const filename of ["handler.esm.js"]) {
 					builder.copy(
 						fileURLToPath(new URL(`./${filename}`, import.meta.url)),
 						join(serverDirectory, filename),

@@ -1,4 +1,6 @@
+import { Buffer } from "node:buffer";
 import { pipeline } from "node:stream/promises";
+import type { APIGatewayProxyEventV2, Context } from "aws-lambda";
 import { server } from "SERVER_DEST";
 
 const HOP_BY_HOP = new Set([
@@ -13,19 +15,29 @@ const HOP_BY_HOP = new Set([
 	"content-length",
 ]);
 
-await server.init({ env: process.env });
+const parseConnection = (header?: string | null) =>
+	new Set(
+		header ? header.split(",").map((name) => name.trim().toLowerCase()) : [],
+	);
 
-export const handler = awslambda.streamifyResponse(
-	async (event, responseStream) => {
-		const method = event.requestContext.http.method;
-		const headers = event.headers || {};
+await server.init({
+	env: process.env as Record<string, string>,
+});
 
-		const origin = `${headers["x-forwarded-proto"] || "https"}://${
-			headers["x-forwarded-host"] || headers.host
-		}`;
+export const handler = awslambda.streamifyResponse<APIGatewayProxyEventV2>(
+	async (event, responseStream, context: Context) => {
+		const { method, sourceIp } = event.requestContext.http;
+		const headers = event.headers ?? {};
+
+		const proto =
+			headers["x-forwarded-proto"]?.split(",")[0]?.trim() || "https";
+		const host =
+			headers["x-forwarded-host"]?.split(",")[0]?.trim() ||
+			headers.host ||
+			event.requestContext.domainName;
 
 		const url = new URL(
-			`${origin}${event.rawPath}${
+			`${proto}://${host}${event.rawPath}${
 				event.rawQueryString ? `?${event.rawQueryString}` : ""
 			}`,
 		);
@@ -38,26 +50,26 @@ export const handler = awslambda.streamifyResponse(
 		}
 
 		const requestHeaders = new Headers();
-		const connectionHeaders = new Set(
-			(headers.connection || "")
-				.split(",")
-				.map((name: string) => name.trim().toLowerCase()),
-		);
+		const requestConn = parseConnection(headers.connection);
 
 		for (const [k, v] of Object.entries(headers)) {
 			const name = k.toLowerCase();
-
 			if (
 				typeof v === "string" &&
 				!HOP_BY_HOP.has(name) &&
-				!connectionHeaders.has(name)
+				!requestConn.has(name)
 			) {
-				requestHeaders.append(k, v);
+				requestHeaders.append(name, v);
 			}
 		}
 
 		if (event.cookies?.length) {
-			requestHeaders.set("cookie", event.cookies.join("; "));
+			const existing = requestHeaders.get("cookie");
+			const joined = event.cookies.join("; ");
+			requestHeaders.set(
+				"cookie",
+				existing ? `${existing}; ${joined}` : joined,
+			);
 		}
 
 		const request = new Request(url, {
@@ -67,44 +79,36 @@ export const handler = awslambda.streamifyResponse(
 		});
 
 		const response = await server.respond(request, {
-			getClientAddress: () => event.requestContext.http.sourceIp,
+			platform: { event, context },
+			getClientAddress: () => sourceIp,
 		});
 
 		const responseHeaders: Record<string, string> = {};
-		const responseConnectionHeaders = new Set(
-			(response.headers.get("connection") || "")
-				.split(",")
-				.map((name) => name.trim().toLowerCase()),
-		);
+		const responseConn = parseConnection(response.headers.get("connection"));
 
 		for (const [k, v] of response.headers) {
 			const name = k.toLowerCase();
-
 			if (
-				HOP_BY_HOP.has(name) ||
-				responseConnectionHeaders.has(name) ||
-				name === "set-cookie"
+				!HOP_BY_HOP.has(name) &&
+				!responseConn.has(name) &&
+				name !== "set-cookie"
 			) {
-				continue;
+				responseHeaders[name] = v;
 			}
-
-			responseHeaders[name] = v;
 		}
 
-		responseStream = awslambda.HttpResponseStream.from(responseStream, {
+		const stream = awslambda.HttpResponseStream.from(responseStream, {
 			statusCode: response.status,
 			headers: responseHeaders,
 			cookies: response.headers.getSetCookie(),
 		});
 
-		responseStream.write("");
-
-		if (method === "HEAD") {
+		if (method === "HEAD" || !response.body) {
 			await response.body?.cancel();
-			await pipeline([], responseStream);
+			stream.end();
 			return;
 		}
 
-		await pipeline(response.body ?? [], responseStream);
+		await pipeline(response.body, stream);
 	},
 );
