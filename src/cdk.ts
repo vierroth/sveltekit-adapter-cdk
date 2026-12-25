@@ -33,6 +33,9 @@ import {
 	FunctionRuntime,
 	FunctionUrlOriginAccessControl,
 	HttpVersion,
+	IOrigin,
+	OriginBase,
+	OriginProps,
 	OriginRequestHeaderBehavior,
 	OriginRequestPolicy,
 	S3OriginAccessControl,
@@ -205,30 +208,37 @@ export interface SvelteKitGlobalProps {
 	readonly certificate?: ICertificate;
 }
 
+class RegionalBucketOrigin extends OriginBase {
+	constructor(domainName: string, props: OriginProps) {
+		super(domainName, props);
+	}
+	protected renderS3OriginConfig(): CfnDistribution.S3OriginConfigProperty {
+		return { originAccessIdentity: "" };
+	}
+}
+
 export class SvelteKitGlobal extends Construct {
 	public readonly cloudFront: Distribution;
 
 	constructor(scope: Construct, id: string, props: SvelteKitGlobalProps) {
 		super(scope, id);
 
-		if (props.locals.length < 1) {
+		if (!props.locals.length) {
 			throw new Error("SvelteKitGlobal requires at least one SvelteKitLocal.");
 		}
 
 		const regions = props.locals.map((local) => {
 			const region = Stack.of(local).region;
-			if (Token.isUnresolved(region) || !REGION_COORDS[region]) {
-				throw new Error(
-					`SvelteKitLocal stack must specify an explicit supported AWS region (got "${region}").`,
-				);
+			const coords = REGION_COORDS[region];
+			if (Token.isUnresolved(region) || !coords) {
+				throw new Error(`Unsupported or unresolved AWS region: "${region}"`);
 			}
-			return { local, region, coords: REGION_COORDS[region] };
+			return { local, region, coords };
 		});
 
 		const fnOac = new FunctionUrlOriginAccessControl(this, "FnOac", {
 			signing: Signing.SIGV4_ALWAYS,
 		});
-
 		const s3Oac = new S3OriginAccessControl(this, "S3Oac", {
 			signing: Signing.SIGV4_ALWAYS,
 		});
@@ -247,102 +257,74 @@ export class SvelteKitGlobal extends Construct {
 			},
 		);
 
-		const regionsJson = JSON.stringify(
-			regions.map(({ region, coords }) => ({
-				r: region,
-				lat: coords[0],
-				lon: coords[1],
-			})),
-		);
-
 		const nearestLogic = `
-			var REGIONS = ${regionsJson};
-			function selectNearest(request, prefix) {
-				var h = request.headers;
-				var latH = h["cloudfront-viewer-latitude"];
-				var lonH = h["cloudfront-viewer-longitude"];
-				if (!latH || !lonH) return;
-				var lat1 = parseFloat(latH.value) * 0.017453292519943295;
-				var lon1 = parseFloat(lonH.value) * 0.017453292519943295;
-				var best = REGIONS[0].r;
-				var bestDist = Infinity;
-				for (var i = 0; i < REGIONS.length; i++) {
-					var reg = REGIONS[i];
-					var lat2 = reg.lat * 0.017453292519943295;
-					var dLat = lat2 - lat1;
-					var dLon = reg.lon * 0.017453292519943295 - lon1;
-					var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-						Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-					if (a < bestDist) {
-						bestDist = a;
-						best = reg.r;
-					}
-				}
-				cf.selectRequestOriginById(prefix + "-" + best);
-			}
-		`;
+            import cf from "cloudfront";
+            var REGIONS = ${JSON.stringify(regions.map((r) => [r.region, r.coords[0], r.coords[1]]))};
+            function selectNearest(request, prefix) {
+                var h = request.headers;
+                var latH = h["cloudfront-viewer-latitude"];
+                var lonH = h["cloudfront-viewer-longitude"];
+                if (!latH || !lonH) return;
+                var rad = 0.017453292519943295;
+                var lat1 = parseFloat(latH.value) * rad;
+                var lon1 = parseFloat(lonH.value) * rad;
+                var best = REGIONS[0][0], bestDist = Infinity;
+                for (var i = 0; i < REGIONS.length; i++) {
+                    var reg = REGIONS[i], lat2 = reg[1] * rad;
+                    var dLat = lat2 - lat1, dLon = reg[2] * rad - lon1;
+                    var a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+                    if (a < bestDist) { bestDist = a; best = reg[0]; }
+                }
+                cf.selectRequestOriginById(prefix + "-" + best);
+            }
+        `;
 
 		const routeServer = new Function(this, "RouteServer", {
 			runtime: FunctionRuntime.JS_2_0,
 			code: FunctionCode.fromInline(`
-				import cf from "cloudfront";
-				${nearestLogic}
-				function handler(event) {
-					var request = event.request;
-					if (request.headers.host) {
-						request.headers["x-forwarded-host"] = { value: request.headers.host.value };
-					}
-					selectNearest(request, "fn");
-					return request;
-				}
-			`),
+                ${nearestLogic}
+                function handler(event) {
+                    var req = event.request;
+                    if (req.headers.host) req.headers["x-forwarded-host"] = { value: req.headers.host.value };
+                    selectNearest(req, "fn");
+                    return req;
+                }
+            `),
 		});
 
 		const routeClient = new Function(this, "RouteClient", {
 			runtime: FunctionRuntime.JS_2_0,
 			code: FunctionCode.fromInline(`
-				import cf from "cloudfront";
-				${nearestLogic}
-				function handler(event) {
-					selectNearest(event.request, "client");
-					return event.request;
-				}
-			`),
+                ${nearestLogic}
+                function handler(event) {
+                    var req = event.request;
+                    req.uri = "/client" + req.uri;
+                    selectNearest(req, "s3");
+                    return req;
+                }
+            `),
 		});
+		routeClient.node.addDependency(routeServer);
 
-		const primary = regions[0];
-
-		const primaryFnOrigin = new HttpOrigin(
-			Fn.select(2, Fn.split("/", primary.local.functionUrl.url)),
-			{
-				originId: `fn-${primary.region}`,
+		const origins = regions.map(({ local, region }) => ({
+			fn: new HttpOrigin(Fn.select(2, Fn.split("/", local.functionUrl.url)), {
+				originId: `fn-${region}`,
 				originAccessControlId: fnOac.originAccessControlId,
-			},
-		);
-
-		const primaryClientOrigin = new HttpOrigin(
-			primary.local.bucket.bucketRegionalDomainName,
-			{
-				originId: `client-${primary.region}`,
-				originPath: "/client",
+			}),
+			s3: new RegionalBucketOrigin(local.bucket.bucketRegionalDomainName, {
+				originId: `s3-${region}`,
 				originAccessControlId: s3Oac.originAccessControlId,
-			},
-		);
-
-		const primaryPrerenderedOrigin = prerendered.size
-			? new HttpOrigin(primary.local.bucket.bucketRegionalDomainName, {
-					originId: `prerendered-${primary.region}`,
-					originPath: "/prerendered",
-					originAccessControlId: s3Oac.originAccessControlId,
-				})
-			: undefined;
+			}),
+		}));
+		const fnOrigin = origins[0].fn;
+		const s3Origin = origins[0].s3;
 
 		this.cloudFront = new Distribution(this, "CloudFront", {
 			domainNames: props.domainNames,
 			certificate: props.certificate,
 			httpVersion: HttpVersion.HTTP2_AND_3,
 			defaultBehavior: {
-				origin: primaryFnOrigin,
+				origin: fnOrigin,
 				viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
 				originRequestPolicy: OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
 				allowedMethods: AllowedMethods.ALLOW_ALL,
@@ -356,126 +338,67 @@ export class SvelteKitGlobal extends Construct {
 			},
 		});
 
-		const clientBehaviorOptions = {
+		const dist = this.cloudFront as unknown as {
+			addOrigin(origin: IOrigin): string;
+		};
+		for (const { fn, s3 } of origins.slice(1)) {
+			dist.addOrigin(fn);
+			dist.addOrigin(s3);
+		}
+
+		const clientBehavior = {
 			viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
 			originRequestPolicy: s3OriginRequestPolicy,
 			allowedMethods: AllowedMethods.ALLOW_GET_HEAD,
 			functionAssociations: [
-				{
-					eventType: FunctionEventType.VIEWER_REQUEST,
-					function: routeClient,
-				},
+				{ eventType: FunctionEventType.VIEWER_REQUEST, function: routeClient },
 			],
 		};
 
-		this.cloudFront.addBehavior(
-			`${appPath}/*`,
-			primaryClientOrigin,
-			clientBehaviorOptions,
-		);
+		this.cloudFront.addBehavior(`${appPath}/*`, s3Origin, clientBehavior);
 
-		assets.forEach((asset) => {
+		for (const asset of assets) {
 			const path = asset.replace(/^\/+/, "");
 			if (path.toLowerCase() !== ".ds_store") {
 				this.cloudFront.addBehavior(
 					`${base ? `${base}/` : "/"}${path}`,
-					primaryClientOrigin,
-					clientBehaviorOptions,
+					s3Origin,
+					clientBehavior,
 				);
 			}
-		});
+		}
 
-		if (prerendered.size && primaryPrerenderedOrigin) {
+		if (prerendered.size) {
 			const routePrerendered = new Function(this, "RoutePrerendered", {
 				runtime: FunctionRuntime.JS_2_0,
 				code: FunctionCode.fromInline(`
-					import cf from "cloudfront";
-					${nearestLogic}
-					function handler(event) {
-						var request = event.request;
-						var lastSegment = request.uri.split("/").pop();
-						if (!lastSegment || !lastSegment.includes(".")) {
-							if (request.uri.endsWith("/")) {
-								request.uri += "index";
-							}
-							request.uri += ".html";
-						}
-						selectNearest(request, "prerendered");
-						return request;
-					}
-				`),
+                    ${nearestLogic}
+                    function handler(event) {
+                        var req = event.request;
+                        var last = req.uri.split("/").pop();
+                        if (!last || !last.includes(".")) req.uri += (req.uri.endsWith("/") ? "index" : "") + ".html";
+                        req.uri = "/prerendered" + req.uri;
+                        selectNearest(req, "s3");
+                        return req;
+                    }
+                `),
 			});
+			routePrerendered.node.addDependency(routeClient);
 
-			prerendered.forEach((asset) => {
-				this.cloudFront.addBehavior(asset, primaryPrerenderedOrigin, {
-					functionAssociations: [
-						{
-							eventType: FunctionEventType.VIEWER_REQUEST,
-							function: routePrerendered,
-						},
-					],
-					viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-					originRequestPolicy: s3OriginRequestPolicy,
-					allowedMethods: AllowedMethods.ALLOW_GET_HEAD,
-				});
-			});
-		}
-
-		const cfnDist = this.cloudFront.node.defaultChild as CfnDistribution;
-
-		cfnDist.addPropertyOverride(
-			"DistributionConfig.Origins.1.CustomOriginConfig",
-			undefined,
-		);
-		cfnDist.addPropertyOverride("DistributionConfig.Origins.1.S3OriginConfig", {
-			OriginAccessIdentity: "",
-		});
-
-		let nextIndex = 2;
-		if (prerendered.size) {
-			cfnDist.addPropertyOverride(
-				"DistributionConfig.Origins.2.CustomOriginConfig",
-				undefined,
-			);
-			cfnDist.addPropertyOverride(
-				"DistributionConfig.Origins.2.S3OriginConfig",
-				{ OriginAccessIdentity: "" },
-			);
-			nextIndex = 3;
-		}
-
-		for (const { local, region } of regions.slice(1)) {
-			cfnDist.addPropertyOverride(`DistributionConfig.Origins.${nextIndex++}`, {
-				Id: `fn-${region}`,
-				DomainName: Fn.select(2, Fn.split("/", local.functionUrl.url)),
-				OriginAccessControlId: fnOac.originAccessControlId,
-				CustomOriginConfig: {
-					HTTPPort: 80,
-					HTTPSPort: 443,
-					OriginProtocolPolicy: "https-only",
-					OriginSSLProtocols: ["TLSv1.2"],
-				},
-			});
-
-			cfnDist.addPropertyOverride(`DistributionConfig.Origins.${nextIndex++}`, {
-				Id: `client-${region}`,
-				DomainName: local.bucket.bucketRegionalDomainName,
-				OriginPath: "/client",
-				OriginAccessControlId: s3Oac.originAccessControlId,
-				S3OriginConfig: { OriginAccessIdentity: "" },
-			});
-
-			if (prerendered.size) {
-				cfnDist.addPropertyOverride(
-					`DistributionConfig.Origins.${nextIndex++}`,
+			const prerenderedBehavior = {
+				viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+				originRequestPolicy: s3OriginRequestPolicy,
+				allowedMethods: AllowedMethods.ALLOW_GET_HEAD,
+				functionAssociations: [
 					{
-						Id: `prerendered-${region}`,
-						DomainName: local.bucket.bucketRegionalDomainName,
-						OriginPath: "/prerendered",
-						OriginAccessControlId: s3Oac.originAccessControlId,
-						S3OriginConfig: { OriginAccessIdentity: "" },
+						eventType: FunctionEventType.VIEWER_REQUEST,
+						function: routePrerendered,
 					},
-				);
+				],
+			};
+
+			for (const path of prerendered) {
+				this.cloudFront.addBehavior(path, s3Origin, prerenderedBehavior);
 			}
 		}
 	}
