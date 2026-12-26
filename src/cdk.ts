@@ -14,7 +14,6 @@ import {
 } from "aws-cdk-lib/aws-s3-deployment";
 import {
 	Alias,
-	CfnPermission,
 	FunctionUrl,
 	FunctionUrlAuthType,
 	InvokeMode,
@@ -31,7 +30,6 @@ import {
 	FunctionCode,
 	FunctionEventType,
 	FunctionRuntime,
-	FunctionUrlOriginAccessControl,
 	HttpVersion,
 	IOrigin,
 	OriginBase,
@@ -124,29 +122,9 @@ export class SvelteKitLocal extends Construct {
 		this.functionAlias = this.function.addAlias("Live");
 
 		this.functionUrl = this.functionAlias.addFunctionUrl({
-			authType: FunctionUrlAuthType.AWS_IAM,
+			authType: FunctionUrlAuthType.NONE,
 			invokeMode: InvokeMode.RESPONSE_STREAM,
 		});
-
-		new CfnPermission(this, "CloudFrontInvokeUrl", {
-			action: "lambda:InvokeFunctionUrl",
-			functionName: this.functionAlias.functionArn,
-			principal: "cloudfront.amazonaws.com",
-			sourceAccount: Stack.of(this).account,
-			functionUrlAuthType: FunctionUrlAuthType.AWS_IAM,
-		});
-
-		const invokePermission = new CfnPermission(
-			this,
-			"CloudFrontInvokeFunction",
-			{
-				action: "lambda:InvokeFunction",
-				functionName: this.functionAlias.functionArn,
-				principal: "cloudfront.amazonaws.com",
-				sourceAccount: Stack.of(this).account,
-			},
-		);
-		invokePermission.addPropertyOverride("InvokedViaFunctionUrl", true);
 
 		this.bucket = new Bucket(this, "Bucket", {
 			removalPolicy: RemovalPolicy.DESTROY,
@@ -236,9 +214,6 @@ export class SvelteKitGlobal extends Construct {
 			return { local, region, coords };
 		});
 
-		const fnOac = new FunctionUrlOriginAccessControl(this, "FnOac", {
-			signing: Signing.SIGV4_ALWAYS,
-		});
 		const s3Oac = new S3OriginAccessControl(this, "S3Oac", {
 			signing: Signing.SIGV4_ALWAYS,
 		});
@@ -309,7 +284,6 @@ export class SvelteKitGlobal extends Construct {
 		const origins = regions.map(({ local, region }) => ({
 			fn: new HttpOrigin(Fn.select(2, Fn.split("/", local.functionUrl.url)), {
 				originId: `fn-${region}`,
-				originAccessControlId: fnOac.originAccessControlId,
 			}),
 			s3: new RegionalBucketOrigin(local.bucket.bucketRegionalDomainName, {
 				originId: `s3-${region}`,
