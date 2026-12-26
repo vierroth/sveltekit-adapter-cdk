@@ -14,33 +14,40 @@ import {
 } from "aws-cdk-lib/aws-s3-deployment";
 import {
 	Alias,
+	Code,
+	Function as LambdaFunction,
 	FunctionUrl,
 	FunctionUrlAuthType,
 	InvokeMode,
 	Runtime,
 	type FunctionOptions,
 } from "aws-cdk-lib/aws-lambda";
+import { Rule, Schedule } from "aws-cdk-lib/aws-events";
+import { LambdaFunction as LambdaTarget } from "aws-cdk-lib/aws-events-targets";
+import { StringParameter } from "aws-cdk-lib/aws-ssm";
+import {
+	AwsCustomResource,
+	AwsCustomResourcePolicy,
+	PhysicalResourceId,
+} from "aws-cdk-lib/custom-resources";
 import type { ICertificate } from "aws-cdk-lib/aws-certificatemanager";
 import {
 	AllowedMethods,
 	CachePolicy,
-	CfnDistribution,
 	Distribution,
 	Function,
 	FunctionCode,
 	FunctionEventType,
 	FunctionRuntime,
 	HttpVersion,
-	IOrigin,
-	OriginBase,
-	OriginProps,
+	KeyValueStore,
 	OriginRequestHeaderBehavior,
 	OriginRequestPolicy,
 	S3OriginAccessControl,
 	Signing,
 	ViewerProtocolPolicy,
 } from "aws-cdk-lib/aws-cloudfront";
-import { HttpOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
+import { HttpOrigin, S3BucketOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
 import { fileURLToPath } from "node:url";
 
 import { appPath, assets, base, prerendered } from "MANIFEST_DEST";
@@ -93,6 +100,7 @@ export class SvelteKitLocal extends Construct {
 	public readonly functionAlias: Alias;
 	public readonly functionUrl: FunctionUrl;
 	public readonly bucket: Bucket;
+	public readonly watchdogConfig: StringParameter;
 
 	constructor(scope: Construct, id: string, props: SvelteKitLocalProps = {}) {
 		super(scope, id);
@@ -143,6 +151,81 @@ export class SvelteKitLocal extends Construct {
 			}),
 		);
 
+		this.watchdogConfig = new StringParameter(this, "WatchdogConfig", {
+			stringValue: "{}",
+		});
+
+		const watchdog = new LambdaFunction(this, "Watchdog", {
+			runtime: Runtime.NODEJS_26_X,
+			handler: "index.handler",
+			timeout: Duration.seconds(20),
+			memorySize: 128,
+			environment: { PARAM: this.watchdogConfig.parameterName },
+			code: Code.fromInline(`
+				const { SSMClient, GetParameterCommand } = require("@aws-sdk/client-ssm");
+				const { CloudFrontKeyValueStoreClient, DescribeKeyValueStoreCommand, GetKeyCommand, PutKeyCommand, DeleteKeyCommand } = require("@aws-sdk/client-cloudfront-keyvaluestore");
+				require("@aws-sdk/signature-v4a");
+				const ssm = new SSMClient({});
+				const kvs = new CloudFrontKeyValueStoreClient({});
+				const jitter = () => new Promise((r) => setTimeout(r, 1000 + Math.random() * 2000));
+				exports.handler = async () => {
+					const { Parameter } = await ssm.send(new GetParameterCommand({ Name: process.env.PARAM }));
+					const cfg = JSON.parse(Parameter?.Value || "{}");
+					if (!cfg.kvsArn || !cfg.targets?.length) return;
+					await Promise.all(cfg.targets.map(async ({ region, url }) => {
+						let down = true;
+						for (let i = 0; i < 3; i++) {
+							try {
+								const res = await fetch(url, { signal: AbortSignal.timeout(2500) });
+								if (res.status === 200) { down = false; break; }
+							} catch {}
+							if (i < 2) await jitter();
+						}
+						const Key = "down:" + region;
+						for (let i = 0; i < 3; i++) {
+							try {
+								let currentlyDown = false;
+								try {
+									await kvs.send(new GetKeyCommand({ KvsARN: cfg.kvsArn, Key }));
+									currentlyDown = true;
+								} catch (e) {
+									if (e.name !== "ResourceNotFoundException") throw e;
+								}
+								if (down === currentlyDown) break;
+								const { ETag } = await kvs.send(new DescribeKeyValueStoreCommand({ KvsARN: cfg.kvsArn }));
+								if (down) await kvs.send(new PutKeyCommand({ KvsARN: cfg.kvsArn, Key, Value: "1", IfMatch: ETag }));
+								else await kvs.send(new DeleteKeyCommand({ KvsARN: cfg.kvsArn, Key, IfMatch: ETag }));
+								break;
+							} catch (e) {
+								if (i === 2) throw e;
+								await jitter();
+							}
+						}
+					}));
+				};
+			`),
+		});
+
+		this.watchdogConfig.grantRead(watchdog);
+		watchdog.addToRolePolicy(
+			new PolicyStatement({
+				actions: [
+					"cloudfront-keyvaluestore:DescribeKeyValueStore",
+					"cloudfront-keyvaluestore:GetKey",
+					"cloudfront-keyvaluestore:PutKey",
+					"cloudfront-keyvaluestore:DeleteKey",
+				],
+				resources: [
+					`arn:aws:cloudfront::${Stack.of(this).account}:key-value-store/*`,
+				],
+			}),
+		);
+
+		new Rule(this, "WatchdogRule", {
+			schedule: Schedule.rate(Duration.minutes(2)),
+			targets: [new LambdaTarget(watchdog)],
+		});
+
 		new BucketDeployment(this, "ClientBucketDeployment", {
 			destinationBucket: this.bucket,
 			destinationKeyPrefix: "client",
@@ -172,8 +255,8 @@ export class SvelteKitLocal extends Construct {
 				],
 				cacheControl: [
 					CacheControl.setPublic(),
-					CacheControl.maxAge(Duration.minutes(4)),
-					CacheControl.sMaxAge(Duration.minutes(4)),
+					CacheControl.maxAge(Duration.minutes(20)),
+					CacheControl.sMaxAge(Duration.minutes(20)),
 				],
 			});
 		}
@@ -182,21 +265,14 @@ export class SvelteKitLocal extends Construct {
 
 export interface SvelteKitGlobalProps {
 	readonly locals: SvelteKitLocal[];
+	readonly healthCheckPath?: string;
 	readonly domainNames?: string[];
 	readonly certificate?: ICertificate;
 }
 
-class RegionalBucketOrigin extends OriginBase {
-	constructor(domainName: string, props: OriginProps) {
-		super(domainName, props);
-	}
-	protected renderS3OriginConfig(): CfnDistribution.S3OriginConfigProperty {
-		return { originAccessIdentity: "" };
-	}
-}
-
 export class SvelteKitGlobal extends Construct {
 	public readonly cloudFront: Distribution;
+	public readonly keyValueStore: KeyValueStore;
 
 	constructor(scope: Construct, id: string, props: SvelteKitGlobalProps) {
 		super(scope, id);
@@ -214,9 +290,7 @@ export class SvelteKitGlobal extends Construct {
 			return { local, region, coords };
 		});
 
-		const s3Oac = new S3OriginAccessControl(this, "S3Oac", {
-			signing: Signing.SIGV4_ALWAYS,
-		});
+		this.keyValueStore = new KeyValueStore(this, "KeyValueStore ");
 
 		const s3OriginRequestPolicy = new OriginRequestPolicy(
 			this,
@@ -233,65 +307,101 @@ export class SvelteKitGlobal extends Construct {
 		);
 
 		const nearestLogic = `
-            import cf from "cloudfront";
-            var REGIONS = ${JSON.stringify(regions.map((r) => [r.region, r.coords[0], r.coords[1]]))};
-            function selectNearest(request, prefix) {
-                var h = request.headers;
-                var latH = h["cloudfront-viewer-latitude"];
-                var lonH = h["cloudfront-viewer-longitude"];
-                if (!latH || !lonH) return;
-                var rad = 0.017453292519943295;
-                var lat1 = parseFloat(latH.value) * rad;
-                var lon1 = parseFloat(lonH.value) * rad;
-                var best = REGIONS[0][0], bestDist = Infinity;
-                for (var i = 0; i < REGIONS.length; i++) {
-                    var reg = REGIONS[i], lat2 = reg[1] * rad;
-                    var dLat = lat2 - lat1, dLon = reg[2] * rad - lon1;
-                    var a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
-                    if (a < bestDist) { bestDist = a; best = reg[0]; }
-                }
-                cf.selectRequestOriginById(prefix + "-" + best);
-            }
-        `;
+			import cf from "cloudfront";
+			var kvs = cf.kvs();
+			var REGIONS = ${JSON.stringify(regions.map((r) => [r.region, r.coords[0], r.coords[1]]))};
+			async function selectNearest(request, prefix) {
+				var healthy = [];
+				for (var i = 0; i < REGIONS.length; i++) {
+					var down = false;
+					try { down = await kvs.exists("down:" + REGIONS[i][0]); } catch (e) {}
+					if (!down) healthy.push(REGIONS[i]);
+				}
+				var pool = healthy.length ? healthy : REGIONS;
+				var h = request.headers;
+				var latH = h["cloudfront-viewer-latitude"];
+				var lonH = h["cloudfront-viewer-longitude"];
+				var best = pool[0][0];
+				if (latH && lonH) {
+					var rad = 0.017453292519943295;
+					var lat1 = parseFloat(latH.value) * rad;
+					var lon1 = parseFloat(lonH.value) * rad;
+					var bestDist = Infinity;
+					for (var j = 0; j < pool.length; j++) {
+						var reg = pool[j], lat2 = reg[1] * rad;
+						var dLat = lat2 - lat1, dLon = reg[2] * rad - lon1;
+						var a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+						if (a < bestDist) { bestDist = a; best = reg[0]; }
+					}
+				}
+				cf.selectRequestOriginById(prefix + "-" + best);
+			}
+		`;
 
 		const routeServer = new Function(this, "RouteServer", {
 			runtime: FunctionRuntime.JS_2_0,
+			keyValueStore: this.keyValueStore,
 			code: FunctionCode.fromInline(`
-                ${nearestLogic}
-                function handler(event) {
-                    var req = event.request;
-                    if (req.headers.host) req.headers["x-forwarded-host"] = { value: req.headers.host.value };
-                    selectNearest(req, "fn");
-                    return req;
-                }
-            `),
+				${nearestLogic}
+				async function handler(event) {
+					var req = event.request;
+					if (req.headers.host) req.headers["x-forwarded-host"] = { value: req.headers.host.value };
+					await selectNearest(req, "fn");
+					return req;
+				}
+			`),
 		});
 
 		const routeClient = new Function(this, "RouteClient", {
 			runtime: FunctionRuntime.JS_2_0,
+			keyValueStore: this.keyValueStore,
 			code: FunctionCode.fromInline(`
-                ${nearestLogic}
-                function handler(event) {
-                    var req = event.request;
-                    req.uri = "/client" + req.uri;
-                    selectNearest(req, "s3");
-                    return req;
-                }
-            `),
+				${nearestLogic}
+				async function handler(event) {
+					var req = event.request;
+					req.uri = "/client" + req.uri;
+					await selectNearest(req, "s3");
+					return req;
+				}
+			`),
 		});
 		routeClient.node.addDependency(routeServer);
 
 		const origins = regions.map(({ local, region }) => ({
+			region,
 			fn: new HttpOrigin(Fn.select(2, Fn.split("/", local.functionUrl.url)), {
 				originId: `fn-${region}`,
 			}),
-			s3: new RegionalBucketOrigin(local.bucket.bucketRegionalDomainName, {
-				originId: `s3-${region}`,
-				originAccessControlId: s3Oac.originAccessControlId,
-			}),
+			s3: S3BucketOrigin.withOriginAccessControl(
+				Bucket.fromBucketAttributes(this, `Bucket-${region}`, {
+					bucketName: local.bucket.bucketName,
+					bucketRegionalDomainName: local.bucket.bucketRegionalDomainName,
+					region,
+				}),
+				{
+					originId: `s3-${region}`,
+					originAccessControl: new S3OriginAccessControl(this, "S3Oac", {
+						signing: Signing.SIGV4_ALWAYS,
+					}),
+				},
+			),
 		}));
+
 		const fnOrigin = origins[0].fn;
 		const s3Origin = origins[0].s3;
+
+		const serverBehavior = {
+			viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+			originRequestPolicy: OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+			allowedMethods: AllowedMethods.ALLOW_ALL,
+			cachePolicy: CachePolicy.CACHING_DISABLED,
+			functionAssociations: [
+				{
+					eventType: FunctionEventType.VIEWER_REQUEST,
+					function: routeServer,
+				},
+			],
+		};
 
 		this.cloudFront = new Distribution(this, "CloudFront", {
 			domainNames: props.domainNames,
@@ -299,25 +409,13 @@ export class SvelteKitGlobal extends Construct {
 			httpVersion: HttpVersion.HTTP2_AND_3,
 			defaultBehavior: {
 				origin: fnOrigin,
-				viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-				originRequestPolicy: OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-				allowedMethods: AllowedMethods.ALLOW_ALL,
-				cachePolicy: CachePolicy.CACHING_DISABLED,
-				functionAssociations: [
-					{
-						eventType: FunctionEventType.VIEWER_REQUEST,
-						function: routeServer,
-					},
-				],
+				...serverBehavior,
 			},
 		});
 
-		const dist = this.cloudFront as unknown as {
-			addOrigin(origin: IOrigin): string;
-		};
-		for (const { fn, s3 } of origins.slice(1)) {
-			dist.addOrigin(fn);
-			dist.addOrigin(s3);
+		for (const { region, fn, s3 } of origins.slice(1)) {
+			this.cloudFront.addBehavior(`/_origins/fn/${region}`, fn, serverBehavior);
+			this.cloudFront.addBehavior(`/_origins/s3/${region}`, s3, serverBehavior);
 		}
 
 		const clientBehavior = {
@@ -345,17 +443,18 @@ export class SvelteKitGlobal extends Construct {
 		if (prerendered.size) {
 			const routePrerendered = new Function(this, "RoutePrerendered", {
 				runtime: FunctionRuntime.JS_2_0,
+				keyValueStore: this.keyValueStore,
 				code: FunctionCode.fromInline(`
-                    ${nearestLogic}
-                    function handler(event) {
-                        var req = event.request;
-                        var last = req.uri.split("/").pop();
-                        if (!last || !last.includes(".")) req.uri += (req.uri.endsWith("/") ? "index" : "") + ".html";
-                        req.uri = "/prerendered" + req.uri;
-                        selectNearest(req, "s3");
-                        return req;
-                    }
-                `),
+					${nearestLogic}
+					async function handler(event) {
+						var req = event.request;
+						var last = req.uri.split("/").pop();
+						if (!last || !last.includes(".")) req.uri += (req.uri.endsWith("/") ? "index" : "") + ".html";
+						req.uri = "/prerendered" + req.uri;
+						await selectNearest(req, "s3");
+						return req;
+					}
+				`),
 			});
 			routePrerendered.node.addDependency(routeClient);
 
@@ -374,6 +473,42 @@ export class SvelteKitGlobal extends Construct {
 			for (const path of prerendered) {
 				this.cloudFront.addBehavior(path, s3Origin, prerenderedBehavior);
 			}
+		}
+
+		if (regions.length > 1) {
+			const checkPath = (props.healthCheckPath ?? "/").replace(/^\/+/, "");
+			regions.forEach(({ local, region }, i) => {
+				const offsets = regions.length === 2 ? [1] : [1, 2];
+				const targets = offsets.map((offset) => {
+					const peer = regions[(i + offset) % regions.length];
+					return {
+						region: peer.region,
+						url: `${peer.local.functionUrl.url}${checkPath}`,
+					};
+				});
+				const call = {
+					service: "SSM",
+					action: "putParameter",
+					region,
+					parameters: {
+						Name: local.watchdogConfig.parameterName,
+						Value: Stack.of(this).toJsonString({
+							kvsArn: this.keyValueStore.keyValueStoreArn,
+							targets,
+						}),
+						Type: "String",
+						Overwrite: true,
+					},
+					physicalResourceId: PhysicalResourceId.of(`WatchdogCfg-${region}`),
+				};
+				new AwsCustomResource(this, `WatchdogCfg-${region}`, {
+					onCreate: call,
+					onUpdate: call,
+					policy: AwsCustomResourcePolicy.fromSdkCalls({
+						resources: [local.watchdogConfig.parameterArn],
+					}),
+				});
+			});
 		}
 	}
 }
