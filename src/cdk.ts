@@ -1,5 +1,13 @@
 import { Construct } from "constructs";
-import { Duration, Fn, RemovalPolicy, Size, Stack, Token } from "aws-cdk-lib";
+import {
+	Duration,
+	Fn,
+	Lazy,
+	RemovalPolicy,
+	Size,
+	Stack,
+	Token,
+} from "aws-cdk-lib";
 import { Bucket } from "aws-cdk-lib/aws-s3";
 import { Effect, PolicyStatement, ServicePrincipal } from "aws-cdk-lib/aws-iam";
 import {
@@ -32,6 +40,7 @@ import {
 } from "aws-cdk-lib/custom-resources";
 import type { ICertificate } from "aws-cdk-lib/aws-certificatemanager";
 import {
+	type AddBehaviorOptions,
 	AllowedMethods,
 	CachePolicy,
 	Distribution,
@@ -47,7 +56,11 @@ import {
 	Signing,
 	ViewerProtocolPolicy,
 } from "aws-cdk-lib/aws-cloudfront";
-import { HttpOrigin, S3BucketOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
+import {
+	HttpOrigin,
+	type HttpOriginProps,
+	S3BucketOrigin,
+} from "aws-cdk-lib/aws-cloudfront-origins";
 import { fileURLToPath } from "node:url";
 
 import { appPath, assets, base, prerendered } from "MANIFEST_DEST";
@@ -89,6 +102,74 @@ const REGION_COORDS: Record<string, [number, number]> = {
 	"ap-northeast-2": [37.57, 126.98],
 	"ap-northeast-3": [34.69, 135.5],
 };
+
+function nearestScript(
+	regions: { region: string; coords: [number, number] }[],
+	behaviorId = "",
+) {
+	return `
+		import cf from "cloudfront";
+		var kvs = cf.kvs();
+		var REGIONS = ${JSON.stringify(regions.map((r) => [r.region, r.coords[0], r.coords[1]]))};
+		var BEHAVIOR_ID = ${JSON.stringify(behaviorId)};
+		async function selectNearest(request, prefix) {
+			var downSet = {};
+			try {
+				var raw = await kvs.get("down");
+				var items = raw ? raw.split(",") : [];
+				for (var k = 0; k < items.length; k++) {
+					var entry = items[k];
+					if (!entry.includes(":")) downSet[entry] = true;
+					else if (BEHAVIOR_ID && entry.startsWith(BEHAVIOR_ID + ":")) downSet[entry.slice(BEHAVIOR_ID.length + 1)] = true;
+				}
+			} catch (e) {
+				if (!e || !String(e).includes("NotFound")) console.log("KVS read error:", e);
+			}
+			var healthy = [];
+			for (var i = 0; i < REGIONS.length; i++) {
+				if (!downSet[REGIONS[i][0]]) healthy.push(REGIONS[i]);
+			}
+			var pool = healthy.length ? healthy : REGIONS;
+			var h = request.headers;
+			var lat = h["cloudfront-viewer-latitude"] ? parseFloat(h["cloudfront-viewer-latitude"].value) : NaN;
+			var lon = h["cloudfront-viewer-longitude"] ? parseFloat(h["cloudfront-viewer-longitude"].value) : NaN;
+			var first = pool[0][0];
+			var second = pool.length > 1 ? pool[1][0] : null;
+			if (!Number.isNaN(lat) && !Number.isNaN(lon)) {
+				var rad = 0.017453292519943295;
+				var lat1 = lat * rad, lon1 = lon * rad;
+				var best1 = Infinity, best2 = Infinity;
+				for (var j = 0; j < pool.length; j++) {
+					var r = pool[j], lat2 = r[1] * rad;
+					var dLat = lat2 - lat1, dLon = r[2] * rad - lon1;
+					var a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+					if (a < best1) {
+						best2 = best1;
+						second = first;
+						best1 = a;
+						first = r[0];
+					} else if (a < best2) {
+						best2 = a;
+						second = r[0];
+					}
+				}
+			}
+			if (second && second !== first) {
+				cf.createRequestOriginGroup({
+					originIds: [
+						{ originId: prefix + "-" + first },
+						{ originId: prefix + "-" + second }
+					],
+					failoverCriteria: {
+						statusCodes: [500, 502, 503, 504]
+					}
+				});
+			} else {
+				cf.selectRequestOriginById(prefix + "-" + first);
+			}
+		}
+	`;
+}
 
 export interface SvelteKitLocalProps extends FunctionOptions {
 	readonly runtime?: Runtime;
@@ -158,7 +239,7 @@ export class SvelteKitLocal extends Construct {
 		const watchdog = new LambdaFunction(this, "Watchdog", {
 			runtime: Runtime.NODEJS_26_X,
 			handler: "index.handler",
-			timeout: Duration.seconds(20),
+			timeout: Duration.seconds(45),
 			memorySize: 128,
 			environment: { PARAM: this.watchdogConfig.parameterName },
 			code: Code.fromInline(`
@@ -172,36 +253,43 @@ export class SvelteKitLocal extends Construct {
 					const { Parameter } = await ssm.send(new GetParameterCommand({ Name: process.env.PARAM }));
 					const cfg = JSON.parse(Parameter?.Value || "{}");
 					if (!cfg.kvsArn || !cfg.targets?.length) return;
-					await Promise.all(cfg.targets.map(async ({ region, url }) => {
+					const results = await Promise.all(cfg.targets.map(async ({ item, url, headers }) => {
 						let down = true;
 						for (let i = 0; i < 3; i++) {
 							try {
-								const res = await fetch(url, { signal: AbortSignal.timeout(2500) });
+								const res = await fetch(url, { headers, signal: AbortSignal.timeout(2500) });
 								if (res.status === 200) { down = false; break; }
 							} catch {}
 							if (i < 2) await jitter();
 						}
-						const Key = "down:" + region;
-						for (let i = 0; i < 3; i++) {
-							try {
-								let currentlyDown = false;
-								try {
-									await kvs.send(new GetKeyCommand({ KvsARN: cfg.kvsArn, Key }));
-									currentlyDown = true;
-								} catch (e) {
-									if (e.name !== "ResourceNotFoundException") throw e;
-								}
-								if (down === currentlyDown) break;
-								const { ETag } = await kvs.send(new DescribeKeyValueStoreCommand({ KvsARN: cfg.kvsArn }));
-								if (down) await kvs.send(new PutKeyCommand({ KvsARN: cfg.kvsArn, Key, Value: "1", IfMatch: ETag }));
-								else await kvs.send(new DeleteKeyCommand({ KvsARN: cfg.kvsArn, Key, IfMatch: ETag }));
-								break;
-							} catch (e) {
-								if (i === 2) throw e;
-								await jitter();
-							}
-						}
+						return { item, down };
 					}));
+					for (let i = 0; i < 5; i++) {
+						try {
+							let raw = "";
+							try {
+								const res = await kvs.send(new GetKeyCommand({ KvsARN: cfg.kvsArn, Key: "down" }));
+								raw = res.Value || "";
+							} catch (e) {
+								if (e.name !== "ResourceNotFoundException") throw e;
+							}
+							const current = new Set(raw ? raw.split(",") : []);
+							let changed = false;
+							for (const { item, down } of results) {
+								if (down && !current.has(item)) { current.add(item); changed = true; }
+								else if (!down && current.has(item)) { current.delete(item); changed = true; }
+							}
+							if (!changed) break;
+							const { ETag } = await kvs.send(new DescribeKeyValueStoreCommand({ KvsARN: cfg.kvsArn }));
+							const next = [...current].sort().join(",");
+							if (next) await kvs.send(new PutKeyCommand({ KvsARN: cfg.kvsArn, Key: "down", Value: next, IfMatch: ETag }));
+							else if (raw) await kvs.send(new DeleteKeyCommand({ KvsARN: cfg.kvsArn, Key: "down", IfMatch: ETag }));
+							break;
+						} catch (e) {
+							if (i === 4) throw e;
+							await jitter();
+						}
+					}
 				};
 			`),
 		});
@@ -263,8 +351,26 @@ export class SvelteKitLocal extends Construct {
 	}
 }
 
+export interface RegionalOriginConfig {
+	readonly region: string;
+	readonly domainName: string;
+	readonly originProps?: Omit<HttpOriginProps, "originId">;
+}
+
+export interface AddRegionalBehaviorOptions extends Omit<
+	AddBehaviorOptions,
+	"functionAssociations"
+> {
+	readonly id: string;
+	readonly origins: RegionalOriginConfig[];
+	readonly viewerRequestCode?: string;
+	readonly healthCheckPath?: string;
+	readonly preferredRegion?: string;
+}
+
 export interface SvelteKitGlobalProps {
 	readonly locals: SvelteKitLocal[];
+	readonly preferredRegion?: string;
 	readonly healthCheckPath?: string;
 	readonly domainNames?: string[];
 	readonly certificate?: ICertificate;
@@ -273,6 +379,12 @@ export interface SvelteKitGlobalProps {
 export class SvelteKitGlobal extends Construct {
 	public readonly cloudFront: Distribution;
 	public readonly keyValueStore: KeyValueStore;
+	private lastFunction: Function;
+	private readonly behaviorChecks: {
+		id: string;
+		path: string;
+		regions: string[];
+	}[] = [];
 
 	constructor(scope: Construct, id: string, props: SvelteKitGlobalProps) {
 		super(scope, id);
@@ -290,6 +402,11 @@ export class SvelteKitGlobal extends Construct {
 			return { local, region, coords };
 		});
 
+		if (props.preferredRegion) {
+			const idx = regions.findIndex((r) => r.region === props.preferredRegion);
+			if (idx > 0) regions.unshift(...regions.splice(idx, 1));
+		}
+
 		this.keyValueStore = new KeyValueStore(this, "KeyValueStore ");
 
 		const s3OriginRequestPolicy = new OriginRequestPolicy(
@@ -306,37 +423,7 @@ export class SvelteKitGlobal extends Construct {
 			},
 		);
 
-		const nearestLogic = `
-			import cf from "cloudfront";
-			var kvs = cf.kvs();
-			var REGIONS = ${JSON.stringify(regions.map((r) => [r.region, r.coords[0], r.coords[1]]))};
-			async function selectNearest(request, prefix) {
-				var healthy = [];
-				for (var i = 0; i < REGIONS.length; i++) {
-					var down = false;
-					try { down = await kvs.exists("down:" + REGIONS[i][0]); } catch (e) {}
-					if (!down) healthy.push(REGIONS[i]);
-				}
-				var pool = healthy.length ? healthy : REGIONS;
-				var h = request.headers;
-				var latH = h["cloudfront-viewer-latitude"];
-				var lonH = h["cloudfront-viewer-longitude"];
-				var best = pool[0][0];
-				if (latH && lonH) {
-					var rad = 0.017453292519943295;
-					var lat1 = parseFloat(latH.value) * rad;
-					var lon1 = parseFloat(lonH.value) * rad;
-					var bestDist = Infinity;
-					for (var j = 0; j < pool.length; j++) {
-						var reg = pool[j], lat2 = reg[1] * rad;
-						var dLat = lat2 - lat1, dLon = reg[2] * rad - lon1;
-						var a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
-						if (a < bestDist) { bestDist = a; best = reg[0]; }
-					}
-				}
-				cf.selectRequestOriginById(prefix + "-" + best);
-			}
-		`;
+		const nearestLogic = nearestScript(regions);
 
 		const routeServer = new Function(this, "RouteServer", {
 			runtime: FunctionRuntime.JS_2_0,
@@ -366,6 +453,11 @@ export class SvelteKitGlobal extends Construct {
 			`),
 		});
 		routeClient.node.addDependency(routeServer);
+		this.lastFunction = routeClient;
+
+		const oac = new S3OriginAccessControl(this, "S3Oac", {
+			signing: Signing.SIGV4_ALWAYS,
+		});
 
 		const origins = regions.map(({ local, region }) => ({
 			region,
@@ -380,9 +472,7 @@ export class SvelteKitGlobal extends Construct {
 				}),
 				{
 					originId: `s3-${region}`,
-					originAccessControl: new S3OriginAccessControl(this, "S3Oac", {
-						signing: Signing.SIGV4_ALWAYS,
-					}),
+					originAccessControl: oac,
 				},
 			),
 		}));
@@ -456,7 +546,8 @@ export class SvelteKitGlobal extends Construct {
 					}
 				`),
 			});
-			routePrerendered.node.addDependency(routeClient);
+			routePrerendered.node.addDependency(this.lastFunction);
+			this.lastFunction = routePrerendered;
 
 			const prerenderedBehavior = {
 				viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
@@ -477,25 +568,54 @@ export class SvelteKitGlobal extends Construct {
 
 		if (regions.length > 1) {
 			const checkPath = (props.healthCheckPath ?? "/").replace(/^\/+/, "");
+			const cfDomain =
+				props.domainNames?.[0] ?? this.cloudFront.distributionDomainName;
+
 			regions.forEach(({ local, region }, i) => {
-				const offsets = regions.length === 2 ? [1] : [1, 2];
-				const targets = offsets.map((offset) => {
-					const peer = regions[(i + offset) % regions.length];
-					return {
-						region: peer.region,
-						url: `${peer.local.functionUrl.url}${checkPath}`,
-					};
+				const value = Lazy.string({
+					produce: () => {
+						const offsets = regions.length === 2 ? [1] : [1, 2];
+						const targets: {
+							item: string;
+							url: string;
+							headers?: Record<string, string>;
+						}[] = offsets.map((offset) => {
+							const peer = regions[(i + offset) % regions.length];
+							return {
+								item: peer.region,
+								url: `${peer.local.functionUrl.url}${checkPath}`,
+							};
+						});
+
+						for (const check of this.behaviorChecks) {
+							if (check.regions.length > 1) {
+								const bOffsets = check.regions.length === 2 ? [1] : [1, 2];
+								for (const offset of bOffsets) {
+									const peerRegion =
+										check.regions[(i + offset) % check.regions.length];
+									targets.push({
+										item: `${check.id}:${peerRegion}`,
+										url: `https://${cfDomain}/${check.path}`,
+										headers: { "x-watchdog-region": peerRegion },
+									});
+								}
+							}
+						}
+
+						return Stack.of(this).toJsonString({
+							kvsArn: this.keyValueStore.keyValueStoreArn,
+							targets,
+						});
+					},
 				});
+
 				const call = {
 					service: "SSM",
 					action: "putParameter",
 					region,
 					parameters: {
 						Name: local.watchdogConfig.parameterName,
-						Value: Stack.of(this).toJsonString({
-							kvsArn: this.keyValueStore.keyValueStoreArn,
-							targets,
-						}),
+						Value: value,
 						Type: "String",
 						Overwrite: true,
 					},
@@ -509,6 +629,102 @@ export class SvelteKitGlobal extends Construct {
 					}),
 				});
 			});
+		}
+	}
+
+	public addRegionalBehavior(
+		pathPattern: string,
+		options: AddRegionalBehaviorOptions,
+	) {
+		const {
+			id,
+			origins,
+			viewerRequestCode,
+			healthCheckPath,
+			preferredRegion,
+			...cfOptions
+		} = options;
+
+		if (!origins.length) {
+			throw new Error(`Behavior "${id}" requires at least one origin.`);
+		}
+		if (id.includes(":") || id.includes(",")) {
+			throw new Error(`Behavior id "${id}" cannot contain ":" or ",".`);
+		}
+
+		const resolved = origins.map((o) => {
+			const coords = REGION_COORDS[o.region];
+			if (Token.isUnresolved(o.region) || !coords) {
+				throw new Error(`Unsupported or unresolved AWS region: "${o.region}"`);
+			}
+			return { ...o, coords };
+		});
+
+		if (preferredRegion) {
+			const idx = resolved.findIndex((r) => r.region === preferredRegion);
+			if (idx > 0) resolved.unshift(...resolved.splice(idx, 1));
+		}
+
+		if (healthCheckPath) {
+			this.behaviorChecks.push({
+				id,
+				path: healthCheckPath.replace(/^\/+/, ""),
+				regions: resolved.map((r) => r.region),
+			});
+		}
+
+		const routeFn = new Function(this, `Route-${id}`, {
+			runtime: FunctionRuntime.JS_2_0,
+			keyValueStore: this.keyValueStore,
+			code: FunctionCode.fromInline(`
+				${nearestScript(resolved, healthCheckPath ? id : "")}
+				async function handler(event) {
+					var req = event.request;
+					${viewerRequestCode ?? ""}
+					var pin = req.headers["x-watchdog-region"];
+					if (pin && REGIONS.some(r => r[0] === pin.value)) {
+						delete req.headers["x-watchdog-region"];
+						cf.selectRequestOriginById(${JSON.stringify(id)} + "-" + pin.value);
+						return req;
+					}
+					await selectNearest(req, ${JSON.stringify(id)});
+					return req;
+				}
+			`),
+		});
+		routeFn.node.addDependency(this.lastFunction);
+		this.lastFunction = routeFn;
+
+		const httpOrigins = resolved.map(({ region, domainName, originProps }) => ({
+			region,
+			origin: new HttpOrigin(domainName, {
+				...originProps,
+				originId: `${id}-${region}`,
+			}),
+		}));
+
+		const behavior: AddBehaviorOptions = {
+			viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+			originRequestPolicy: OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+			allowedMethods: AllowedMethods.ALLOW_ALL,
+			cachePolicy: CachePolicy.CACHING_DISABLED,
+			...cfOptions,
+			functionAssociations: [
+				{
+					eventType: FunctionEventType.VIEWER_REQUEST,
+					function: routeFn,
+				},
+			],
+		};
+
+		this.cloudFront.addBehavior(pathPattern, httpOrigins[0].origin, behavior);
+
+		for (const { region, origin } of httpOrigins.slice(1)) {
+			this.cloudFront.addBehavior(
+				`/_origins/${id}/${region}`,
+				origin,
+				behavior,
+			);
 		}
 	}
 }
