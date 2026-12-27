@@ -1,13 +1,5 @@
 import { Construct } from "constructs";
-import {
-	Duration,
-	Fn,
-	Lazy,
-	RemovalPolicy,
-	Size,
-	Stack,
-	Token,
-} from "aws-cdk-lib";
+import { Duration, Fn, Lazy, RemovalPolicy, Size, Stack } from "aws-cdk-lib";
 import { Bucket } from "aws-cdk-lib/aws-s3";
 import { Effect, PolicyStatement, ServicePrincipal } from "aws-cdk-lib/aws-iam";
 import {
@@ -65,6 +57,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 import { appPath, assets, base, prerendered } from "MANIFEST_DEST";
+import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs";
 
 const REGION_COORDS: Record<string, [number, number]> = {
 	"us-east-1": [39.04, -77.49],
@@ -243,6 +236,10 @@ export class SvelteKitLocal extends Construct {
 			timeout: Duration.seconds(45),
 			memorySize: 128,
 			environment: { PARAM: this.watchdogConfig.parameterName },
+			logGroup: new LogGroup(this, "LogGroup", {
+				retention: RetentionDays.ONE_DAY,
+				removalPolicy: RemovalPolicy.DESTROY,
+			}),
 			code: Code.fromInline(`
 				const { SSMClient, GetParameterCommand } = require("@aws-sdk/client-ssm");
 				const { CloudFrontKeyValueStoreClient, DescribeKeyValueStoreCommand, GetKeyCommand, PutKeyCommand, DeleteKeyCommand } = require("@aws-sdk/client-cloudfront-keyvaluestore");
@@ -263,6 +260,7 @@ export class SvelteKitLocal extends Construct {
 							} catch {}
 							if (i < 2) await jitter();
 						}
+						console.log(\`\${url} [\${item}]: \${down ? "unhealthy" : "healthy"}\`);
 						return { item, down };
 					}));
 					for (let i = 0; i < 5; i++) {
@@ -396,7 +394,7 @@ export class SvelteKitGlobal extends Construct {
 		const regions = props.locals.map((local) => {
 			const region = Stack.of(local).region;
 			const coords = REGION_COORDS[region];
-			if (Token.isUnresolved(region) || !coords) {
+			if (!coords) {
 				throw new Error(`Unsupported or unresolved AWS region: "${region}"`);
 			}
 			return { local, region, coords };
@@ -433,6 +431,14 @@ export class SvelteKitGlobal extends Construct {
 				async function handler(event) {
 					var req = event.request;
 					if (req.headers.host) req.headers["x-forwarded-host"] = { value: req.headers.host.value };
+					var pin = req.headers["x-watchdog-region"];
+					if (pin) {
+						delete req.headers["x-watchdog-region"];
+						if (REGIONS.some(r => r[0] === pin.value)) {
+							cf.selectRequestOriginById("fn-" + pin.value);
+							return req;
+						}
+					}
 					await selectNearest(req, "fn");
 					return req;
 				}
@@ -583,7 +589,8 @@ export class SvelteKitGlobal extends Construct {
 							const peer = regions[(i + offset) % regions.length];
 							return {
 								item: peer.region,
-								url: `${peer.local.functionUrl.url}${checkPath}`,
+								url: `https://${cfDomain}/${checkPath}`,
+								headers: { "x-watchdog-region": peer.region },
 							};
 						});
 
@@ -622,7 +629,6 @@ export class SvelteKitGlobal extends Construct {
 					physicalResourceId: PhysicalResourceId.of(`WatchdogCfg-${region}`),
 				};
 				new AwsCustomResource(this, `WatchdogCfg-${region}`, {
-					onCreate: call,
 					onUpdate: call,
 					policy: AwsCustomResourcePolicy.fromSdkCalls({
 						resources: [local.watchdogConfig.parameterArn],
@@ -654,7 +660,7 @@ export class SvelteKitGlobal extends Construct {
 
 		const resolved = origins.map((o) => {
 			const coords = REGION_COORDS[o.region];
-			if (Token.isUnresolved(o.region) || !coords) {
+			if (!coords) {
 				throw new Error(`Unsupported or unresolved AWS region: "${o.region}"`);
 			}
 			return { ...o, coords };

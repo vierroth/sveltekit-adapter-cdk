@@ -1,6 +1,6 @@
 {
 	"name": "@flit/sveltekit-adapter-cdk",
-	"version": "3.0.9",
+	"version": "3.0.12",
 	"description": "SvelteKit adapter for AWS CDK",
 	"keywords": [
 		"aws",
