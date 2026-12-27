@@ -61,6 +61,7 @@ import {
 	type HttpOriginProps,
 	S3BucketOrigin,
 } from "aws-cdk-lib/aws-cloudfront-origins";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 import { appPath, assets, base, prerendered } from "MANIFEST_DEST";
@@ -361,7 +362,6 @@ export interface AddRegionalBehaviorOptions extends Omit<
 	AddBehaviorOptions,
 	"functionAssociations"
 > {
-	readonly id: string;
 	readonly origins: RegionalOriginConfig[];
 	readonly viewerRequestCode?: string;
 	readonly healthCheckPath?: string;
@@ -637,7 +637,6 @@ export class SvelteKitGlobal extends Construct {
 		options: AddRegionalBehaviorOptions,
 	) {
 		const {
-			id,
 			origins,
 			viewerRequestCode,
 			healthCheckPath,
@@ -646,11 +645,12 @@ export class SvelteKitGlobal extends Construct {
 		} = options;
 
 		if (!origins.length) {
-			throw new Error(`Behavior "${id}" requires at least one origin.`);
+			throw new Error(
+				`Behavior "${pathPattern}" requires at least one origin.`,
+			);
 		}
-		if (id.includes(":") || id.includes(",")) {
-			throw new Error(`Behavior id "${id}" cannot contain ":" or ",".`);
-		}
+
+		const id = `b-${createHash("sha256").update(pathPattern).digest("hex").slice(0, 8)}`;
 
 		const resolved = origins.map((o) => {
 			const coords = REGION_COORDS[o.region];
