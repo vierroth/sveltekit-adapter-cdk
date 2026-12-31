@@ -29,10 +29,10 @@ import adapter from "@flit/sveltekit-adapter-cdk";
 import { vitePreprocess } from "@sveltejs/vite-plugin-svelte";
 
 export default {
-  preprocess: vitePreprocess(),
-  kit: {
-    adapter: adapter({}),
-  },
+	preprocess: vitePreprocess(),
+	kit: {
+		adapter: adapter({}),
+	},
 };
 ```
 
@@ -43,9 +43,9 @@ import { Construct } from "constructs";
 import { Stack } from "aws-cdk-lib";
 import { RuntimeFamily } from "aws-cdk-lib/aws-lambda";
 import {
-  ARecord,
-  PublicHostedZone,
-  RecordTarget,
+	ARecord,
+	PublicHostedZone,
+	RecordTarget,
 } from "aws-cdk-lib/aws-route53";
 import { CloudFrontTarget } from "aws-cdk-lib/aws-route53-targets";
 import { LambdaPowertoolsLayer } from "cdk-aws-lambda-powertools-layer";
@@ -53,43 +53,43 @@ import { LambdaPowertoolsLayer } from "cdk-aws-lambda-powertools-layer";
 import { SvelteKit } from "your-sveltekit-project";
 
 export class ExampleStack extends Stack {
-  constructor(scope: Construct, id: string) {
-    super(scope, id);
+	constructor(scope: Construct, id: string) {
+		super(scope, id);
 
-    const hostedZone = PublicHostedZone.fromPublicHostedZoneAttributes(
-      this,
-      "HostedZone",
-      {
-        zoneName: "...",
-        hostedZoneId: "...",
-      },
-    );
+		const hostedZone = PublicHostedZone.fromPublicHostedZoneAttributes(
+			this,
+			"HostedZone",
+			{
+				zoneName: "...",
+				hostedZoneId: "...",
+			},
+		);
 
-    const powertools = new LambdaPowertoolsLayer(this, "Powertools", {
-      runtimeFamily: RuntimeFamily.NODEJS,
-      includeExtras: false,
-    });
+		const powertools = new LambdaPowertoolsLayer(this, "Powertools", {
+			runtimeFamily: RuntimeFamily.NODEJS,
+			includeExtras: false,
+		});
 
-    const svelteKit = new SvelteKit(this, "SvelteKit", {
-      layers: [powertools],
-      bundling: {
-        minify: true,
-        sourcesContent: false,
-        externalModules: ["@aws-sdk", "@aws-lambda-powertools"],
-      },
-      environment: {
-        POWERTOOLS_SERVICE_NAME: "example-service",
-      },
-    });
+		const svelteKit = new SvelteKit(this, "SvelteKit", {
+			layers: [powertools],
+			bundling: {
+				minify: true,
+				sourcesContent: false,
+				externalModules: ["@aws-sdk", "@aws-lambda-powertools"],
+			},
+			environment: {
+				POWERTOOLS_SERVICE_NAME: "example-service",
+			},
+		});
 
-    new ARecord(this, "ARecord", {
-      recordName: "example.com",
-      zone: hostedZone,
-      target: RecordTarget.fromAlias(
-        new CloudFrontTarget(svelteKit.cloudFront),
-      ),
-    });
-  }
+		new ARecord(this, "ARecord", {
+			recordName: "example.com",
+			zone: hostedZone,
+			target: RecordTarget.fromAlias(
+				new CloudFrontTarget(svelteKit.cloudFront),
+			),
+		});
+	}
 }
 ```
 

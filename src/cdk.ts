@@ -34,7 +34,10 @@ import type { ICertificate } from "aws-cdk-lib/aws-certificatemanager";
 import {
 	type AddBehaviorOptions,
 	AllowedMethods,
+	CacheCookieBehavior,
+	CacheHeaderBehavior,
 	CachePolicy,
+	CacheQueryStringBehavior,
 	Distribution,
 	Function,
 	FunctionCode,
@@ -54,6 +57,8 @@ import {
 	S3BucketOrigin,
 } from "aws-cdk-lib/aws-cloudfront-origins";
 import { createHash } from "node:crypto";
+import { readdirSync } from "node:fs";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { appPath, assets, base, prerendered } from "MANIFEST_DEST";
@@ -106,7 +111,7 @@ function nearestScript(
 		var kvs = cf.kvs();
 		var REGIONS = ${JSON.stringify(regions.map((r) => [r.region, r.coords[0], r.coords[1]]))};
 		var BEHAVIOR_ID = ${JSON.stringify(behaviorId)};
-		async function selectNearest(request, prefix) {
+		async function selectNearest(request, prefix, statusCodes) {
 			var downSet = {};
 			try {
 				var raw = await kvs.get("down");
@@ -155,7 +160,7 @@ function nearestScript(
 						{ originId: prefix + "-" + second }
 					],
 					failoverCriteria: {
-						statusCodes: [500, 502, 503, 504]
+						statusCodes: statusCodes || [500, 502, 503, 504]
 					}
 				});
 			} else {
@@ -212,6 +217,12 @@ export class SvelteKitLocal extends Construct {
 		this.bucket = new Bucket(this, "Bucket", {
 			removalPolicy: RemovalPolicy.DESTROY,
 			autoDeleteObjects: true,
+			lifecycleRules: [
+				{
+					tagFilters: { expired: "true" },
+					expiration: Duration.days(1),
+				},
+			],
 		});
 
 		this.bucket.addToResourcePolicy(
@@ -247,15 +258,19 @@ export class SvelteKitLocal extends Construct {
 				const ssm = new SSMClient({});
 				const kvs = new CloudFrontKeyValueStoreClient({});
 				const jitter = () => new Promise((r) => setTimeout(r, 1000 + Math.random() * 2000));
+				let lastSynced = null;
+				let lastReadAt = 0;
+				const RECONCILE_MS = 6 * 60 * 60 * 1000;
 				exports.handler = async () => {
 					const { Parameter } = await ssm.send(new GetParameterCommand({ Name: process.env.PARAM }));
 					const cfg = JSON.parse(Parameter?.Value || "{}");
 					if (!cfg.kvsArn || !cfg.targets?.length) return;
 					const results = await Promise.all(cfg.targets.map(async ({ item, url, headers }) => {
 						let down = true;
+						const sep = url.includes("?") ? "&" : "?";
 						for (let i = 0; i < 3; i++) {
 							try {
-								const res = await fetch(url, { headers, signal: AbortSignal.timeout(2500) });
+								const res = await fetch(\`\${url}\${sep}_wd=\${Date.now()}\`, { headers, signal: AbortSignal.timeout(2500) });
 								if (res.status === 200) { down = false; break; }
 							} catch {}
 							if (i < 2) await jitter();
@@ -263,8 +278,11 @@ export class SvelteKitLocal extends Construct {
 						console.log(\`\${url} [\${item}]: \${down ? "unhealthy" : "healthy"}\`);
 						return { item, down };
 					}));
+					const fingerprint = cfg.kvsArn + "|" + results.map(({ item, down }) => item + ":" + (down ? 1 : 0)).sort().join(",");
+					if (fingerprint === lastSynced && Date.now() - lastReadAt < RECONCILE_MS) return;
 					for (let i = 0; i < 5; i++) {
 						try {
+							const { ETag } = await kvs.send(new DescribeKeyValueStoreCommand({ KvsARN: cfg.kvsArn }));
 							let raw = "";
 							try {
 								const res = await kvs.send(new GetKeyCommand({ KvsARN: cfg.kvsArn, Key: "down" }));
@@ -279,7 +297,6 @@ export class SvelteKitLocal extends Construct {
 								else if (!down && current.has(item)) { current.delete(item); changed = true; }
 							}
 							if (!changed) break;
-							const { ETag } = await kvs.send(new DescribeKeyValueStoreCommand({ KvsARN: cfg.kvsArn }));
 							const next = [...current].sort().join(",");
 							if (next) await kvs.send(new PutKeyCommand({ KvsARN: cfg.kvsArn, Key: "down", Value: next, IfMatch: ETag }));
 							else if (raw) await kvs.send(new DeleteKeyCommand({ KvsARN: cfg.kvsArn, Key: "down", IfMatch: ETag }));
@@ -289,6 +306,8 @@ export class SvelteKitLocal extends Construct {
 							await jitter();
 						}
 					}
+					lastSynced = fingerprint;
+					lastReadAt = Date.now();
 				};
 			`),
 		});
@@ -313,39 +332,143 @@ export class SvelteKitLocal extends Construct {
 			targets: [new LambdaTarget(watchdog)],
 		});
 
-		new BucketDeployment(this, "ClientBucketDeployment", {
-			destinationBucket: this.bucket,
-			destinationKeyPrefix: "client",
-			ephemeralStorageSize: Size.gibibytes(6),
-			memoryLimit: 2048,
-			sources: [
-				Source.asset(fileURLToPath(new URL("./client", import.meta.url))),
-			],
-			cacheControl: [
-				CacheControl.setPublic(),
-				CacheControl.maxAge(Duration.days(4)),
-				CacheControl.sMaxAge(Duration.days(4)),
-				CacheControl.immutable(),
-			],
-		});
+		const clientDir = fileURLToPath(new URL("./client", import.meta.url));
+		const prerenderedDir = fileURLToPath(
+			new URL("./prerendered", import.meta.url),
+		);
+		const currentKeys = [
+			...readdirSync(clientDir, { recursive: true, withFileTypes: true })
+				.filter((e) => e.isFile())
+				.map(
+					(e) =>
+						`client/${relative(clientDir, join(e.parentPath, e.name)).replace(/\\/g, "/")}`,
+				),
+			...(prerendered.size
+				? readdirSync(prerenderedDir, {
+						recursive: true,
+						withFileTypes: true,
+					})
+						.filter((e) => e.isFile())
+						.map(
+							(e) =>
+								`prerendered/${relative(prerenderedDir, join(e.parentPath, e.name)).replace(/\\/g, "/")}`,
+						)
+				: []),
+		];
 
-		if (prerendered.size) {
-			new BucketDeployment(this, "PrerenderedBucketDeployment", {
+		const clientDeployment = new BucketDeployment(
+			this,
+			"ClientBucketDeployment",
+			{
 				destinationBucket: this.bucket,
-				destinationKeyPrefix: "prerendered",
+				destinationKeyPrefix: "client",
+				prune: false,
 				ephemeralStorageSize: Size.gibibytes(6),
 				memoryLimit: 2048,
 				sources: [
-					Source.asset(
-						fileURLToPath(new URL("./prerendered", import.meta.url)),
-					),
+					Source.asset(clientDir),
+					Source.jsonData("_manifest.json", currentKeys),
 				],
 				cacheControl: [
 					CacheControl.setPublic(),
-					CacheControl.maxAge(Duration.minutes(20)),
-					CacheControl.sMaxAge(Duration.minutes(20)),
+					CacheControl.maxAge(Duration.days(4)),
+					CacheControl.sMaxAge(Duration.days(4)),
+					CacheControl.immutable(),
 				],
-			});
+			},
+		);
+
+		let prerenderedDeployment: BucketDeployment | undefined;
+		if (prerendered.size) {
+			prerenderedDeployment = new BucketDeployment(
+				this,
+				"PrerenderedBucketDeployment",
+				{
+					destinationBucket: this.bucket,
+					destinationKeyPrefix: "prerendered",
+					prune: false,
+					ephemeralStorageSize: Size.gibibytes(6),
+					memoryLimit: 2048,
+					sources: [Source.asset(prerenderedDir)],
+					cacheControl: [
+						CacheControl.setPublic(),
+						CacheControl.maxAge(Duration.minutes(20)),
+						CacheControl.sMaxAge(Duration.minutes(20)),
+					],
+				},
+			);
+		}
+
+		const expireAssets = new LambdaFunction(this, "ExpireAssets", {
+			runtime: Runtime.NODEJS_26_X,
+			handler: "index.handler",
+			timeout: Duration.minutes(5),
+			memorySize: 256,
+			environment: { BUCKET: this.bucket.bucketName },
+			logGroup: new LogGroup(this, "ExpireAssetsLogGroup", {
+				retention: RetentionDays.ONE_DAY,
+				removalPolicy: RemovalPolicy.DESTROY,
+			}),
+			code: Code.fromInline(`
+				const { S3Client, ListObjectsV2Command, GetObjectCommand, GetObjectTaggingCommand, DeleteObjectTaggingCommand, CopyObjectCommand } = require("@aws-sdk/client-s3");
+				const s3 = new S3Client({});
+				exports.handler = async () => {
+					const Bucket = process.env.BUCKET;
+					const manifestRes = await s3.send(new GetObjectCommand({ Bucket, Key: "client/_manifest.json" }));
+					const current = new Set(JSON.parse(await manifestRes.Body.transformToString()));
+					current.add("client/_manifest.json");
+					for (const Prefix of ["client/", "prerendered/"]) {
+						let ContinuationToken;
+						do {
+							const res = await s3.send(new ListObjectsV2Command({ Bucket, Prefix, ContinuationToken }));
+							await Promise.all((res.Contents || []).map(async ({ Key }) => {
+								if (!Key) return;
+								const { TagSet } = await s3.send(new GetObjectTaggingCommand({ Bucket, Key }));
+								const isExpired = TagSet?.some((t) => t.Key === "expired" && t.Value === "true");
+								if (current.has(Key)) {
+									if (isExpired) await s3.send(new DeleteObjectTaggingCommand({ Bucket, Key }));
+									return;
+								}
+								if (isExpired) return;
+								await s3.send(new CopyObjectCommand({
+									Bucket,
+									Key,
+									CopySource: Bucket + "/" + Key.split("/").map(encodeURIComponent).join("/"),
+									MetadataDirective: "COPY",
+									TaggingDirective: "REPLACE",
+									Tagging: "expired=true",
+								}));
+							}));
+							ContinuationToken = res.NextContinuationToken;
+						} while (ContinuationToken);
+					}
+				};
+			`),
+		});
+
+		this.bucket.grantReadWrite(expireAssets);
+
+		const expireTrigger = new AwsCustomResource(this, "ExpireAssetsTrigger", {
+			onUpdate: {
+				service: "Lambda",
+				action: "invoke",
+				parameters: { FunctionName: expireAssets.functionName },
+				physicalResourceId: PhysicalResourceId.of(
+					createHash("sha256")
+						.update(JSON.stringify(currentKeys))
+						.digest("hex"),
+				),
+			},
+			policy: AwsCustomResourcePolicy.fromStatements([
+				new PolicyStatement({
+					actions: ["lambda:InvokeFunction"],
+					resources: [expireAssets.functionArn],
+				}),
+			]),
+		});
+		expireTrigger.node.addDependency(clientDeployment);
+		if (prerenderedDeployment) {
+			expireTrigger.node.addDependency(prerenderedDeployment);
 		}
 	}
 }
@@ -377,6 +500,7 @@ export interface SvelteKitGlobalProps {
 export class SvelteKitGlobal extends Construct {
 	public readonly cloudFront: Distribution;
 	public readonly keyValueStore: KeyValueStore;
+	private readonly serverCachePolicy: CachePolicy;
 	private lastFunction: Function;
 	private readonly behaviorChecks: {
 		id: string;
@@ -405,7 +529,7 @@ export class SvelteKitGlobal extends Construct {
 			if (idx > 0) regions.unshift(...regions.splice(idx, 1));
 		}
 
-		this.keyValueStore = new KeyValueStore(this, "KeyValueStore ");
+		this.keyValueStore = new KeyValueStore(this, "KeyValueStore");
 
 		const s3OriginRequestPolicy = new OriginRequestPolicy(
 			this,
@@ -420,6 +544,19 @@ export class SvelteKitGlobal extends Construct {
 				),
 			},
 		);
+
+		this.serverCachePolicy = new CachePolicy(this, "ServerGeoCachePolicy", {
+			minTtl: Duration.seconds(0),
+			defaultTtl: Duration.seconds(0),
+			maxTtl: Duration.seconds(1),
+			headerBehavior: CacheHeaderBehavior.allowList(
+				"Authorization",
+				"CloudFront-Viewer-Latitude",
+				"CloudFront-Viewer-Longitude",
+			),
+			cookieBehavior: CacheCookieBehavior.all(),
+			queryStringBehavior: CacheQueryStringBehavior.all(),
+		});
 
 		const nearestLogic = nearestScript(regions);
 
@@ -439,7 +576,7 @@ export class SvelteKitGlobal extends Construct {
 							return req;
 						}
 					}
-					await selectNearest(req, "fn");
+					await selectNearest(req, "fn", [502, 503, 504]);
 					return req;
 				}
 			`),
@@ -490,7 +627,7 @@ export class SvelteKitGlobal extends Construct {
 			viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
 			originRequestPolicy: OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
 			allowedMethods: AllowedMethods.ALLOW_ALL,
-			cachePolicy: CachePolicy.CACHING_DISABLED,
+			cachePolicy: this.serverCachePolicy,
 			functionAssociations: [
 				{
 					eventType: FunctionEventType.VIEWER_REQUEST,
@@ -572,70 +709,74 @@ export class SvelteKitGlobal extends Construct {
 			}
 		}
 
-		if (regions.length > 1) {
-			const checkPath = (props.healthCheckPath ?? "/").replace(/^\/+/, "");
-			const cfDomain =
-				props.domainNames?.[0] ?? this.cloudFront.distributionDomainName;
+		const checkPath = (props.healthCheckPath ?? "/").replace(/^\/+/, "");
+		const cfDomain =
+			props.domainNames?.[0] ?? this.cloudFront.distributionDomainName;
 
-			regions.forEach(({ local, region }, i) => {
-				const value = Lazy.string({
-					produce: () => {
+		regions.forEach(({ local, region }, i) => {
+			const value = Lazy.string({
+				produce: () => {
+					const targets: {
+						item: string;
+						url: string;
+						headers?: Record<string, string>;
+					}[] = [];
+
+					if (regions.length > 1) {
 						const offsets = regions.length === 2 ? [1] : [1, 2];
-						const targets: {
-							item: string;
-							url: string;
-							headers?: Record<string, string>;
-						}[] = offsets.map((offset) => {
+						for (const offset of offsets) {
 							const peer = regions[(i + offset) % regions.length];
-							return {
+							targets.push({
 								item: peer.region,
 								url: `https://${cfDomain}/${checkPath}`,
 								headers: { "x-watchdog-region": peer.region },
-							};
-						});
+							});
+						}
+					}
 
-						for (const check of this.behaviorChecks) {
-							if (check.regions.length > 1) {
-								const bOffsets = check.regions.length === 2 ? [1] : [1, 2];
-								for (const offset of bOffsets) {
-									const peerRegion =
-										check.regions[(i + offset) % check.regions.length];
+					for (const check of this.behaviorChecks) {
+						if (check.regions.length > 1) {
+							check.regions.forEach((peerRegion, j) => {
+								if (
+									j % regions.length === i ||
+									(regions.length > 1 && (j + 1) % regions.length === i)
+								) {
 									targets.push({
 										item: `${check.id}:${peerRegion}`,
 										url: `https://${cfDomain}/${check.path}`,
 										headers: { "x-watchdog-region": peerRegion },
 									});
 								}
-							}
+							});
 						}
+					}
 
-						return Stack.of(this).toJsonString({
-							kvsArn: this.keyValueStore.keyValueStoreArn,
-							targets,
-						});
-					},
-				});
-
-				const call = {
-					service: "SSM",
-					action: "putParameter",
-					region,
-					parameters: {
-						Name: local.watchdogConfig.parameterName,
-						Value: value,
-						Type: "String",
-						Overwrite: true,
-					},
-					physicalResourceId: PhysicalResourceId.of(`WatchdogCfg-${region}`),
-				};
-				new AwsCustomResource(this, `WatchdogCfg-${region}`, {
-					onUpdate: call,
-					policy: AwsCustomResourcePolicy.fromSdkCalls({
-						resources: [local.watchdogConfig.parameterArn],
-					}),
-				});
+					return Stack.of(this).toJsonString({
+						kvsArn: this.keyValueStore.keyValueStoreArn,
+						targets,
+					});
+				},
 			});
-		}
+
+			const call = {
+				service: "SSM",
+				action: "putParameter",
+				region,
+				parameters: {
+					Name: local.watchdogConfig.parameterName,
+					Value: value,
+					Type: "String",
+					Overwrite: true,
+				},
+				physicalResourceId: PhysicalResourceId.of(`WatchdogCfg-${region}`),
+			};
+			new AwsCustomResource(this, `WatchdogCfg-${region}`, {
+				onUpdate: call,
+				policy: AwsCustomResourcePolicy.fromSdkCalls({
+					resources: [local.watchdogConfig.parameterArn],
+				}),
+			});
+		});
 	}
 
 	public addRegionalBehavior(
@@ -693,7 +834,7 @@ export class SvelteKitGlobal extends Construct {
 						cf.selectRequestOriginById(${JSON.stringify(id)} + "-" + pin.value);
 						return req;
 					}
-					await selectNearest(req, ${JSON.stringify(id)});
+					await selectNearest(req, ${JSON.stringify(id)}, [502, 503, 504]);
 					return req;
 				}
 			`),
@@ -713,7 +854,7 @@ export class SvelteKitGlobal extends Construct {
 			viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
 			originRequestPolicy: OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
 			allowedMethods: AllowedMethods.ALLOW_ALL,
-			cachePolicy: CachePolicy.CACHING_DISABLED,
+			cachePolicy: this.serverCachePolicy,
 			...cfOptions,
 			functionAssociations: [
 				{
